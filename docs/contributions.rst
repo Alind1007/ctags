@@ -509,6 +509,12 @@ Title of commit log and pull request
 Commit log
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+Wrap lines of the commit message body at around 72 to 80 characters,
+as overly long lines make it hard to read ``git log`` in a terminal
+(exceptions such as long URLs or quoted tag/code lines are fine).
+The commit title (subject line) may be somewhat longer when needed,
+especially when it carries multiple prefixes.
+
 (For new parsers the following criteria is not applicable.)
 
 Make clear the original motivation for the change and/or the impact
