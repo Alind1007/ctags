@@ -130,7 +130,7 @@ void tracePrintPrefix(const char * szFunction) {}
 void tracePrintFmt(const char * szFormat,...) {}
 void tracePrintNewline(void) {}
 
-void traceMain(void);
+void traceMain(void) {}
 bool isMainTraced(void) { return false; }
 
 #endif // DO_TRACING
