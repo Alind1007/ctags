@@ -1,10 +1,14 @@
-name: run units target on Ubuntu
+name: run tests on Ubuntu
 
 on:
   push:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   testing:

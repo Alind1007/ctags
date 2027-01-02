@@ -89,7 +89,7 @@ clean-local:
 	@if test "$(top_srcdir)" != "$(top_builddir)"; then \
 		rm -rf $(OPTLIB2C_SRCS) $(OPTLIB2C_PCRE2_SRCS); \
 		rm -rf $(TXT2CSTR_SRCS); \
-	else \
+	elif command -v "$${SPHINXBUILD:-sphinx-build}" >/dev/null 2>&1; then \
 		$(MAKE) -C docs clean; \
 	fi
 
@@ -266,7 +266,7 @@ SUFFIXES += .pego
 
 PEGOF_FLAGS = -O all
 .peg.pego:
-	$(pegof_verbose)$(PEGOF) $(PEGOF_FLAGS) -o $(top_builddir)/peg/$(@F) -i "$<"
+	$(pegof_verbose)"$(PEGOF)" $(PEGOF_FLAGS) -o $(top_builddir)/peg/$(@F) -i "$<"
 .pego.c:
 	$(packcc_verbose)$(PACKCC) -o $(top_builddir)/peg/$(*F) $(top_builddir)/peg/$(<F)
 .pego.h:
