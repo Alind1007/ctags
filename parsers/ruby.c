@@ -23,6 +23,7 @@
 #include "parse.h"
 #include "promise.h"
 #include "nestlevel.h"
+#include "ptrarray.h"
 #include "read.h"
 #include "routines.h"
 #include "strlist.h"
@@ -43,12 +44,17 @@
 #define K_ACCESSOR  RUBY_ACCESSOR_KIND
 #define K_ALIAS     RUBY_ALIAS_KIND
 #define K_LIBRARY   RUBY_LIBRARY_KIND
+#define K_HEREDOC   RUBY_HEREDOC_KIND
 
 typedef enum {
 	RUBY_LIBRARY_REQUIRED,
 	RUBY_LIBRARY_REQUIRED_REL,
 	RUBY_LIBRARY_LOADED,
 } rubyLibraryRole;
+
+typedef enum {
+	RUBY_HEREDOC_ENDMARKER,
+} rubyHeredocRole;
 
 /*
 *   DATA DEFINITIONS
@@ -58,6 +64,10 @@ static roleDefinition RubyLibraryRoles [] = {
 	{ true, "required",  "loaded by \"require\" method" },
 	{ true, "requiredRel", "loaded by \"require_relative\" method" },
 	{ true, "loaded", "loaded by \"load\" method" },
+};
+
+static roleDefinition RubyHeredocRoles [] = {
+	{ true, "endmarker", "end marker" },
 };
 
 static kindDefinition RubyKinds [] = {
@@ -70,6 +80,9 @@ static kindDefinition RubyKinds [] = {
 	{ true, 'a', "alias",    "aliases" },
 	{ true, 'L', "library",  "libraries",
 	  .referenceOnly = true, ATTACH_ROLES(RubyLibraryRoles) },
+	{ false, 'h', "heredoc", "marker for here document",
+	  .referenceOnly = false, ATTACH_ROLES(RubyHeredocRoles),
+	  .version = 1 },
 };
 
 typedef enum {
@@ -86,6 +99,12 @@ struct blockData {
 	stringList *mixin;
 	rubySubparser *subparser;
 	int subparserCorkIndex;
+};
+
+struct hereDoc {
+	vString *endMarker;
+	bool indentedEndMarker;	/* started with "<<-" or "<<~" */
+	int corkIndex;
 };
 
 static NestingLevels* nesting = NULL;
@@ -307,7 +326,8 @@ static bool parseRubyOperator (vString* name, const unsigned char** cp,
 /*
 * Emits a tag for the given 'name' of kind 'kind' at the current nesting.
 */
-static int emitRubyTagFull (vString* name, rubyKind kind, bool pushLevel, bool clearName)
+static int emitRubyTagFull (vString* name, rubyKind kind, bool pushLevel, bool clearName,
+							bool qualified)
 {
 	tagEntryInfo tag;
 	vString* scope;
@@ -336,7 +356,7 @@ static int emitRubyTagFull (vString* name, rubyKind kind, bool pushLevel, bool c
 		parent_kind =  parent->kindIndex;
 
 	qualified_name = vStringValue (name);
-	unqualified_name = strrchr (qualified_name, SCOPE_SEPARATOR);
+	unqualified_name = qualified ? strrchr (qualified_name, SCOPE_SEPARATOR) : NULL;
 	if (unqualified_name && unqualified_name[1])
 	{
 		if (unqualified_name > qualified_name)
@@ -356,7 +376,7 @@ static int emitRubyTagFull (vString* name, rubyKind kind, bool pushLevel, bool c
 
 	/* Don't fill the scope field for a tag entry representing
 	 * a global variable. */
-	if (unqualified_name[0] != '$'
+	if ((!qualified || unqualified_name[0] != '$')
 		&& vStringLength (scope) > 0) {
 		Assert (0 <= parent_kind &&
 				(size_t) parent_kind < (ARRAY_SIZE (RubyKinds)));
@@ -386,7 +406,7 @@ static int emitRubyTagFull (vString* name, rubyKind kind, bool pushLevel, bool c
 
 static int emitRubyTag (vString* name, rubyKind kind)
 {
-	return emitRubyTagFull (name, kind, kind != K_CONST, true);
+	return emitRubyTagFull (name, kind, kind != K_CONST, true, true);
 }
 
 /* Tests whether 'ch' is a character in 'list'. */
@@ -569,15 +589,6 @@ static rubyKind parseIdentifier (
 		return K_UNDEFINED;
 	}
 
-	/* Check for operators such as "def []=(key, val)". */
-	if (kind == K_METHOD || kind == K_SINGLETON)
-	{
-		if (parseRubyOperator (name, cp, end))
-		{
-			return kind;
-		}
-	}
-
 	/* Copy the identifier into 'name'. */
 	if (**cp == ':')
 	{
@@ -596,6 +607,15 @@ static rubyKind parseIdentifier (
 		}
 		/* May be symbol like :name. Skip the first character. */
 		++*cp;
+	}
+
+	/* Check for operators such as "def []=(key, val)". */
+	if (kind == K_METHOD || kind == K_SINGLETON)
+	{
+		if (parseRubyOperator (name, cp, end))
+		{
+			return kind;
+		}
 	}
 
 	while (**cp != 0 && (**cp == ':' || isIdentChar (**cp) || charIsIn (**cp, also_ok)))
@@ -743,7 +763,7 @@ static int readAndEmitTagFull (const unsigned char** cp, const unsigned char *en
 		}
 		else
 		{
-			r = emitRubyTagFull (name, actual_kind, pushLevel, clearName);
+			r = emitRubyTagFull (name, actual_kind, pushLevel, clearName, true);
 		}
 		vStringDelete (name);
 	}
@@ -916,11 +936,11 @@ static void emitRubyAccessorTags (vString *a, bool reader, bool writer)
 		return;
 
 	if (reader)
-		emitRubyTagFull (a, K_ACCESSOR, false, !writer);
+		emitRubyTagFull (a, K_ACCESSOR, false, !writer, true);
 	if (writer)
 	{
 		vStringPut (a, '=');
-		emitRubyTagFull (a, K_ACCESSOR, false, true);
+		emitRubyTagFull (a, K_ACCESSOR, false, true, true);
 	}
 }
 
@@ -1019,7 +1039,7 @@ static int readMethodAndEmitTags (const unsigned char **cp, const unsigned char 
 	{
 		bool pushLevel = false;
 		skipWhitespace (cp);
-		if (kind == K_METHOD
+		if ((kind == K_METHOD || kind == K_SINGLETON)
 			&& (**cp == ')'
 				 || strncmp((const char *)*cp, "do", 2) == 0)) {
 			if (**cp == ')')
@@ -1027,10 +1047,10 @@ static int readMethodAndEmitTags (const unsigned char **cp, const unsigned char 
 			pushLevel = true;
 		}
 
-		r = emitRubyTagFull (a, kind, pushLevel, false);
+		r = emitRubyTagFull (a, kind, pushLevel, false, kind != K_SINGLETON);
 
 		/* If the name doesn't make a scope, fill the end: field of the tag. */
-		if (kind == K_METHOD && !pushLevel)
+		if ((kind == K_METHOD || kind == K_SINGLETON) && !pushLevel)
 		{
 			tagEntryInfo *e = getEntryInCorkQueue (r);
 			if (e)
@@ -1040,6 +1060,13 @@ static int readMethodAndEmitTags (const unsigned char **cp, const unsigned char 
 
 	vStringDelete (a);
 	return r;
+}
+
+static bool readDefinedMethod (const unsigned char **cp, const unsigned char *end, rubyKind kind)
+{
+	int r = readMethodAndEmitTags (cp, end, kind);
+	NestingLevel *nl = nestingLevelsGetCurrent (nesting);
+	return nl && r == nl->corkIndex;
 }
 
 static int readStringAndEmitTag (const unsigned char **cp, rubyKind kind, int role)
@@ -1152,6 +1179,138 @@ static rubySubparser *notifyLine (const unsigned char **cp)
 	return NULL;
 }
 
+static struct hereDoc *hereDocNew (const char *endMarker, size_t endMarkerLen, bool indentedEndMarker)
+{
+	struct hereDoc *hereDoc = xMalloc (1, struct hereDoc);
+	hereDoc->endMarker = vStringNew ();
+	vStringNCopyS (hereDoc->endMarker, endMarker, endMarkerLen);
+	hereDoc->indentedEndMarker = indentedEndMarker;
+	hereDoc->corkIndex = makeSimpleTag (hereDoc->endMarker, K_HEREDOC);
+	return hereDoc;
+}
+
+static void hereDocDelete (struct hereDoc *hereDoc)
+{
+	vStringDelete (hereDoc->endMarker);
+	eFree (hereDoc);
+}
+
+/* Read the starter of a here document: <<ID, <<-ID, <<~ID, <<"ID", ...
+ *
+ * There must be no space between "<<" and the ID. If there is one, "<<" is
+ * an operator. */
+static struct hereDoc *readHereDocStarter (const unsigned char **cp)
+{
+	const unsigned char *p = *cp + 2;
+	const unsigned char *id;
+	bool indented = false;
+
+	if (*p == '-' || *p == '~')
+	{
+		indented = true;
+		p++;
+	}
+
+	if (*p == '"' || *p == '\'' || *p == '`')
+	{
+		const unsigned char quote = *p++;
+
+		id = p;
+		while (*p != '\0' && *p != quote)
+			p++;
+		if (*p == '\0')
+			return NULL;
+		*cp = p + 1;
+	}
+	else
+	{
+		id = p;
+		if (isdigit (*p))
+			return NULL;
+		while (isIdentChar (*p) || *p >= 0x80)
+			p++;
+		if (p == id)
+			return NULL;
+		*cp = p;
+	}
+
+	return hereDocNew ((const char *)id, p - id, indented);
+}
+
+/* Find the here documents starting at the line. Their bodies are at the lines
+ * following the line, in the same order. */
+static void collectHereDocs (ptrArray *hereDocs, const unsigned char *line)
+{
+	const unsigned char *cp = line;
+	/* True if "<<" at the cursor is an operator like in "a<<b" or "a[0] <<b". */
+	bool afterOperand = false;
+
+	while (*cp != '\0')
+	{
+		if (*cp == '#')
+			break;
+		else if (*cp == '"' || *cp == '\'' || *cp == '`')
+		{
+			const unsigned char quote = *cp++;
+
+			while (*cp != '\0' && *cp != quote)
+			{
+				if (*cp == '\\' && *(cp + 1) != '\0')
+					cp++;
+				cp++;
+			}
+			if (*cp == quote)
+				cp++;
+			afterOperand = true;
+		}
+		else if (*cp == '<' && *(cp + 1) == '<')
+		{
+			struct hereDoc *hereDoc = afterOperand? NULL: readHereDocStarter (&cp);
+
+			if (hereDoc)
+				ptrArrayAdd (hereDocs, hereDoc);
+			else
+				cp += 2;
+			afterOperand = (hereDoc != NULL);
+		}
+		else if (isIdentChar (*cp))
+		{
+			const unsigned char *id = cp;
+
+			while (isIdentChar (*cp))
+				cp++;
+			/* "<<" in "method <<ID" starts a here document.
+			 * "<<" in "1 <<n" and "class <<self" doesn't. */
+			afterOperand = ! isspace (*cp) || isdigit (*id)
+				|| (cp - id == 5 && strncmp ((const char *)id, "class", 5) == 0);
+		}
+		else
+		{
+			if (! isspace (*cp))
+				afterOperand = (*cp == ')' || *cp == ']' || *cp == '}');
+			cp++;
+		}
+	}
+}
+
+/* Return true if the line is in the body of a here document. */
+static bool isInHereDoc (ptrArray *hereDocs, const unsigned char *line)
+{
+	if (ptrArrayCount (hereDocs) == 0)
+		return false;
+
+	struct hereDoc *hereDoc = ptrArrayItem (hereDocs, 0);
+	if (hereDoc->indentedEndMarker)
+		skipWhitespace (&line);
+	if (strcmp ((const char *)line, vStringValue (hereDoc->endMarker)) == 0)
+	{
+		setTagEndLineToCorkEntry (hereDoc->corkIndex, getInputLineNumber ());
+		makeSimpleRefTag (hereDoc->endMarker, K_HEREDOC, RUBY_HEREDOC_ENDMARKER);
+		ptrArrayDeleteItem (hereDocs, 0);
+	}
+	return true;
+}
+
 static void findRubyTags (void)
 {
 	const unsigned char *line;
@@ -1159,6 +1318,7 @@ static void findRubyTags (void)
 	vString *constant = vStringNew ();
 	vString *leftSide = vStringNew ();
 	bool found_rdoc = false;
+	ptrArray *hereDocs = ptrArrayNew ((ptrArrayDeleteFunc)hereDocDelete);
 
 	nesting = nestingLevelsNewFull (sizeof (struct blockData), deleteBlockData);
 
@@ -1181,6 +1341,9 @@ static void findRubyTags (void)
 		/* if we expect a separator after a while, for, or until statement
 		 * separators are "do", ";" or newline */
 		bool expect_separator = false;
+
+		if (isInHereDoc (hereDocs, line))
+			continue;
 
 		if (found_rdoc == false)
 		{
@@ -1206,6 +1369,8 @@ static void findRubyTags (void)
 		}
 		if (inMultiLineComment)
 			continue;
+
+		collectHereDocs (hereDocs, line);
 
 		skipWhitespace (&cp);
 
@@ -1268,7 +1433,7 @@ static void findRubyTags (void)
 
 			if (expect_separator)
 			{
-				r = emitRubyTagFull(vStringLength (leftSide) > 0? leftSide: NULL, kind, true, false);
+				r = emitRubyTagFull(vStringLength (leftSide) > 0? leftSide: NULL, kind, true, false, true);
 				vStringClear (leftSide);
 			}
 			else
@@ -1354,22 +1519,17 @@ static void findRubyTags (void)
 				vStringPut (alias, '$');
 				if (K_METHOD == parseIdentifier (&cp, lend, alias, K_METHOD)
 					&& vStringLength (alias) > 0)
-					emitRubyTagFull (alias, K_ALIAS, false, false);
+					emitRubyTagFull (alias, K_ALIAS, false, false, true);
 				vStringDelete (alias);
 			}
 		}
 		else if (canMatchKeywordWithAssign (&cp, lend, "alias_method"))
 			readMethodAndEmitTags (&cp, lend, K_ALIAS);
 		else if (canMatchKeywordWithAssign (&cp, lend, "define_method"))
-		{
-			int r = readMethodAndEmitTags (&cp, lend, K_METHOD);
-			/* "define_method(m)" makes a scope.
-			 * In that case, we know we will see '{' or 'do' soon.
-			 */
-			NestingLevel *nl = nestingLevelsGetCurrent (nesting);
-			if (nl && r == nl->corkIndex)
-				expect_separator = true;
-		}
+			expect_separator |= readDefinedMethod (&cp, lend, K_METHOD);
+		else if (canMatchKeywordWithAssign (&cp, lend, "define_singleton_method")
+				 || canMatchKeywordWithAssign (&cp, lend, "self.define_singleton_method"))
+			expect_separator |= readDefinedMethod (&cp, lend, K_SINGLETON);
 		else if ((canMatchKeywordWithAssign (&cp, lend, "private")
 				  || canMatchKeywordWithAssign (&cp, lend, "protected")
 				  || canMatchKeywordWithAssign (&cp, lend, "public")
@@ -1388,8 +1548,8 @@ static void findRubyTags (void)
 
 		while (*cp != '\0')
 		{
-			/* FIXME: we don't cope with here documents,
-			* or regular expression literals, or ... you get the idea.
+			/* FIXME: we don't cope with regular expression literals,
+			* or ... you get the idea.
 			* Hopefully, the restriction above that insists on seeing
 			* definitions at the starts of lines should keep us out of
 			* mischief.
@@ -1475,7 +1635,7 @@ static void findRubyTags (void)
 							 * "do" nor "{" is expected; a scope was not
 							 * pushed.
 							 */
-							|| ((e_scope->kindIndex == K_METHOD) &&
+							|| ((e_scope->kindIndex == K_METHOD || e_scope->kindIndex == K_SINGLETON) &&
 								!e_scope->placeholder)))
 				/* Class.new() ... was found but "do" or `{' is not
 				 * found at the end; no block is made. Let's
@@ -1485,6 +1645,7 @@ static void findRubyTags (void)
 		}
 	}
 	nestingLevelsFree (nesting);
+	ptrArrayDelete (hereDocs);
 	vStringDelete (leftSide);
 	vStringDelete (constant);
 }
@@ -1500,5 +1661,7 @@ extern parserDefinition* RubyParser (void)
 	def->fieldTable = RubyFields;
 	def->fieldCount = ARRAY_SIZE (RubyFields);
 	def->useCork    = CORK_QUEUE;
+	def->versionCurrent = 1;
+	def->versionAge     = 1;
 	return def;
 }
