@@ -263,7 +263,7 @@ To add your optlib parser, ``foo.ctags``, into ``ctags`` do the following steps;
 
 * put ``foo.ctags`` file on ``optlib/`` directory
 * add ``foo.ctags`` on ``OPTLIB2C_INPUT`` variable in ``source.mak``
-* add ``fooParser`` on ``PARSER_LIST`` macro variable in ``main/parser_p.h``
+* add ``fooParser`` on ``PARSER_LIST`` macro variable in ``main/parsers_p.h``
 * add ``foo`` on the list in the section "New parsers" in ``docs/news/HEAD.rst``
 * add ``"..\optlib\foo.c"`` in ``win32/ctags_vs2013.vcxproj``
 * add ``"..\optlib\foo.c"`` in  ``win32/ctags_vs2013.vcxproj.filters``
@@ -508,6 +508,12 @@ Title of commit log and pull request
 
 Commit log
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Wrap lines of the commit message body at around 72 to 80 characters,
+as overly long lines make it hard to read ``git log`` in a terminal
+(exceptions such as long URLs or quoted tag/code lines are fine).
+The commit title (subject line) may be somewhat longer when needed,
+especially when it carries multiple prefixes.
 
 (For new parsers the following criteria is not applicable.)
 

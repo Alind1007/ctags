@@ -29,6 +29,8 @@
 #define HAVE_FNMATCH_H 1
 #define HAVE_PUTENV 1
 #define TMPDIR "\\"
+#define HAVE_GETCURRENTTHREADSTACKLIMITS 1
+#define NEED_PROTO_GETCURRENTTHREADSTACKLIMITS 0 /* the function declared in windows.h  */
 
 int mkstemp (char *template_name);
 
@@ -57,10 +59,6 @@ typedef enum { false, true } bool;
 # define ffblk _finddata_t
 # define FA_DIREC _A_SUBDIR
 # define ff_name name
-
-# if defined(__USE_MINGW_ANSI_STDIO) && defined(__MINGW64_VERSION_MAJOR)
-#  define HAVE_ASPRINTF 1
-# endif
 
 #endif
 

@@ -41,6 +41,7 @@
 #include "rexprcode_p.h"
 #include "routines.h"
 #include "routines_p.h"
+#include "stackguard_p.h"
 #include "stats_p.h"
 #include "subparser.h"
 #include "subparser_p.h"
@@ -390,12 +391,12 @@ extern langType getNamedLanguageFull (const char *const name, size_t len, bool n
 			result = def->id;
 	}
 	else
+	{
+		vString* vstr = vStringNewNInit (name, len);
 		for (i = 0  ;  i < LanguageCount  &&  result == LANG_IGNORE  ;  ++i)
 		{
 			const parserDefinition* const lang = LanguageTable [i].def;
 			Assert (lang->name);
-			vString* vstr = vStringNewInit (name);
-			vStringTruncate (vstr, len);
 
 			if (strcasecmp (vStringValue (vstr), lang->name) == 0)
 				result = i;
@@ -405,8 +406,9 @@ extern langType getNamedLanguageFull (const char *const name, size_t len, bool n
 				if (aliases && stringListCaseMatched (aliases, vStringValue (vstr)))
 					result = i;
 			}
-			vStringDelete (vstr);
 		}
+		vStringDelete (vstr);
+	}
 
 	if (result != LANG_IGNORE
 		&& (!noPretending)
@@ -512,6 +514,7 @@ static langType getPatternLanguageAndSpec (const char *const baseName,
 {
 	langType result = LANG_IGNORE;
 	unsigned int i;
+	const char *extension;
 
 	if (start_index == LANG_AUTO)
 			start_index = 0;
@@ -520,7 +523,12 @@ static langType getPatternLanguageAndSpec (const char *const baseName,
 
 	*spec = NULL;
 
-	if (fullName == NULL)
+	/* After a match, the caller resumes at the next language. We
+	 * already checked every remaining language for higher-priority
+	 * mappings before finding that match. */
+	if (*specType == SPEC_EXTENSION)
+		goto extensions;
+	if (fullName == NULL || *specType == SPEC_PATTERN)
 		goto classical_methods;
 
 	for (i = start_index  ;  i < LanguageCount  &&  result == LANG_IGNORE  ;  ++i)
@@ -560,6 +568,8 @@ static langType getPatternLanguageAndSpec (const char *const baseName,
 		}
 	}
 
+ extensions:
+	extension = fileExtension (baseName);
 	for (i = start_index  ;  i < LanguageCount  &&  result == LANG_IGNORE  ;  ++i)
 	{
 		if (! isLanguageEnabled (i))
@@ -569,8 +579,7 @@ static langType getPatternLanguageAndSpec (const char *const baseName,
 		stringList* const exts = parser->currentExtensions;
 		vString* tmp;
 
-		if (exts != NULL && (tmp = stringListExtensionFinds (exts,
-									 fileExtension (baseName))))
+		if (exts != NULL && (tmp = stringListExtensionFinds (exts, extension)))
 		{
 			result = i;
 			*spec = vStringValue(tmp);
@@ -586,7 +595,7 @@ extern langType getLanguageForFilename (const char *const filename, langType sta
 {
 	const char *const tmp_filename = baseFilename (filename);
 	char *tmp_spec;
-	enum specType tmp_specType;
+	enum specType tmp_specType = SPEC_NONE;
 
 	return getPatternLanguageAndSpec (tmp_filename, filename, startFrom,
 									  (const char **const)&tmp_spec,
@@ -1956,22 +1965,6 @@ extern void enableLanguage (const langType language, const bool state)
 {
 	Assert (0 <= language  &&  language < (int) LanguageCount);
 	LanguageTable [language].def->enabled = state;
-
-	static bool warned_toml;
-	static bool warned_cargo;
-
-	/* See #4096 */
-	if (state && !warned_toml && strcmp (LanguageTable [language].def->name, "TOML") == 0)
-	{
-		warned_toml = true;
-		error (WARNING, "The current implementation of the TOML parser is broken.");
-	}
-
-	if (state && !warned_cargo && strcmp (LanguageTable [language].def->name, "Cargo") == 0)
-	{
-		warned_cargo = true;
-		error (WARNING, "Enabling Cargo subparser may enable TOML parser.");
-	}
 }
 
 #ifdef DO_TRACING
@@ -4392,11 +4385,26 @@ extern bool processFielddefOption (const char *const option, const char *const p
 *   File parsing
 */
 
+static void condPrepareStackGuard (parserDefinition *const lang,
+								   const volatile void *base)
+{
+	if (lang->discardInput)
+		stackGuardPrepare (lang->discardInput, base);
+}
+
+static void condReleaseStackGuard (parserDefinition *const lang)
+{
+	if (lang->discardInput)
+		stackGuardRelease ();
+}
+
 static rescanReason createTagsForFile (const langType language,
 					   const unsigned int passCount)
 {
 	parserDefinition *const lang = LanguageTable [language].def;
 	rescanReason rescan = RESCAN_NONE;
+	/* Keep the stack reference in the frame that encloses the parser call. */
+	volatile unsigned char stackBase;
 
 	resetInputFile (language, passCount > 1 && !isAreaStacked ());
 
@@ -4404,10 +4412,14 @@ static rescanReason createTagsForFile (const langType language,
 
 	notifyInputStart ();
 
+	condPrepareStackGuard (lang, &stackBase);
+
 	if (lang->parser != NULL)
 		lang->parser ();
 	else if (lang->parser2 != NULL)
 		rescan = lang->parser2 (passCount);
+
+	condReleaseStackGuard (lang);
 
 	notifyInputEnd ();
 
@@ -4585,7 +4597,7 @@ extern bool runParserInArea (const langType language,
 							 unsigned long sourceLineOffset,
 							 int promise)
 {
-	bool tagFileResized;
+	bool tagFileResized = false;
 
 	verbose ("runParserInArea: %s; "
 			 "file: %s, "
@@ -4597,13 +4609,15 @@ extern bool runParserInArea (const langType language,
 			 startLine, startCharOffset, sourceLineOffset,
 			 endLine, endCharOffset);
 
-	pushArea (doesParserRequireMemoryStream (language),
+	if (pushArea (doesParserRequireMemoryStream (language),
 			  startLine, startCharOffset,
 			  endLine, endCharOffset,
 			  sourceLineOffset,
-			  promise);
-	tagFileResized = createTagsWithFallback1 (language, NULL);
-	popArea  ();
+			  promise))
+	{
+		tagFileResized = createTagsWithFallback1 (language, NULL);
+		popArea  ();
+	}
 	return tagFileResized;
 
 }
@@ -5419,6 +5433,31 @@ extern unsigned int getLanguageVersionAge (const langType language)
 	return lang->versionAge;
 }
 
+static const char *const stackGuardStatusNames [] = {
+	[STACK_GUARD_UNKNOWN] = "unknown",
+	[STACK_GUARD_IN_USE] = "in-use",
+	[STACK_GUARD_RECURSIVE_UNGUARDED] = "recursive-unguarded",
+	[STACK_GUARD_NO_RECURSION] = "no-recursion",
+};
+
+extern const char *getLanguageStackGuardStatusName (const langType language)
+{
+	Assert (0 <= language && language < (int) LanguageCount);
+	const parserDefinition *def = LanguageTable [language].def;
+	size_t status = (size_t) def->stackGuard;
+	if (status == STACK_GUARD_IN_USE && !def->discardInput)
+	{
+		Assert (def->discardInput);
+		status = STACK_GUARD_UNKNOWN;
+	}
+
+	if (status < ARRAY_SIZE (stackGuardStatusNames) && stackGuardStatusNames [status])
+		return stackGuardStatusNames [status];
+
+	AssertNotReached ();
+	return stackGuardStatusNames [STACK_GUARD_UNKNOWN];
+}
+
 /*
 *   Copyright (c) 2016, Szymon Tomasz Stefanek
 *
@@ -6232,6 +6271,8 @@ static parserDefinition *CTagsSelfTestParser (void)
 	def->kindTable = CTST_Kinds;
 	def->kindCount = KIND_COUNT;
 	def->parser = createCTSTTags;
+	/* Self-promises are processed by the loop in forcePromises(). */
+	def->stackGuard = STACK_GUARD_NO_RECURSION;
 	def->initialize = initCTST;
 	def->invisible = true;
 	def->useMemoryStreamInput = true;

@@ -360,6 +360,122 @@ writes parsers. tokenInfo API is the first fruit of my study.
 
 TBW
 
+.. _collector:
+
+collector API
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``collector`` API (``main/collector.[ch]``) is a ``vString``-based
+helper for building ``typeref`` and ``signature`` field values from
+tokens in token-based parsers. It originated as a generalization of
+the Python parser's ``reprCat()`` helper.
+
+Its key feature is recording the buffer length before each append
+(``lastLen``) so a parser can roll back the last appended token with
+``collectorCompact(collector, true)`` after reading past the end of a
+construct. It also supports an optional length limit (``lenLimit``,
+where ``0`` means no limit) and an integer ``xdata`` slot for
+parser-specific state such as the previous token type.
+
+Invariants and safety
+......................................................................
+
+* Do not modify ``collector->repr`` directly; mutating it outside the
+  ``collector`` API breaks ``lastLen`` consistency.
+* ``collectorIsEmpty()``, ``collectorValue()``, and
+  ``collectorLength()`` accept ``NULL`` and uninitialized collectors
+  (where ``repr == NULL``), returning ``true``, ``""``, and ``0``
+  respectively.
+* ``collectorFini()`` accepts an uninitialized collector because it
+  delegates to ``vStringDelete()``.
+* Mutating helpers (``collectorPut()``, ``collectorCat()``,
+  ``collectorCatCol()``, ``collectorCatWrapped()``,
+  ``collectorCatS()``, ``collectorJoin()``, ``collectorTruncate()``,
+  ``collectorChop()``, and ``collectorCompact()``) keep ``lastLen``
+  consistent with the buffer length.
+
+Initialization and cleanup
+......................................................................
+
+Use ``collectorInit()`` when the collector owns a new ``vString``
+buffer, or the ``COLLECTOR()`` macro when initializing a stack variable
+with an existing ``vString`` or ``NULL``:
+
+.. code-block:: c
+
+    collector c;
+    collectorInit (&c, 0, TOKEN_NONE);
+    /* ... */
+    collectorFini (&c);
+
+    collector c2 = COLLECTOR (NULL, MAX_COLLECTOR_LENGTH, TOKEN_NONE);
+
+Use ``collectorFiniSteal()`` instead of ``collectorFini()`` when
+transferring ownership of the internal ``vString`` to the caller
+without copying.
+
+Parser-side naming convention
+......................................................................
+
+Parsers that build a wrapper around ``collector`` follow this naming
+convention:
+
+* ``<LANG>_COLLECTOR(VSTR)`` (optional): parser-local initializer macro
+  wrapping ``COLLECTOR()`` with the parser's default ``lenLimit`` and
+  initial ``xdata``.
+* ``<lang>CollectorPut(collector, c)`` (optional): parser-local
+  single-character append helper.
+* ``<lang>CollectorAppend(collector, token)``: parser-local
+  token-append helper.
+
+API summary
+......................................................................
+
+============================================== =====================================================
+Function / Macro                               Description
+============================================== =====================================================
+``COLLECTOR(REPR, LEN_LIMIT, XDATA)``          Initializer macro for ``collector``
+``collectorInit(c, lenLimit, xdata)``          Allocate a new ``vString`` buffer and initialize
+``collectorFini(c)``                           Release the internal ``vString`` buffer
+``collectorFiniSteal(c)``                      Finish and return ownership of the internal
+                                               ``vString`` without copying
+``collectorReset(c)``                          Clear the buffer, reset ``lastLen`` and ``xdata``
+``collectorStamp(c, xdata)``                   Record ``lastLen``, update ``xdata``, and return
+                                               the previous ``xdata``
+``collectorStrdup(c)``                         Return a newly allocated copy of the buffer string
+``collectorPut(c, ch)``                        Append a character if within ``lenLimit``
+``collectorPutSeparator(c, ch)``               Append ``ch`` only if non-empty and not already
+                                               ending with ``ch``
+``collectorCat(c, vstr)``                      Append a ``vString``
+``collectorCatCol(dst, src)``                  Append another collector's contents
+``collectorCatWrapped(c, open, vstr, close)``  Append ``open + vstr + close`` as a single unit
+``collectorCatS(c, cstr)``                     Append a C string
+``collectorJoin(c, sep, vstr)``                Join ``vstr`` with ``sep`` using ``vStringJoin()``
+``collectorValue(c)``                          Return the C string (or ``""`` if NULL/uninit)
+``collectorLength(c)``                         Return the length (or ``0`` if NULL/uninit)
+``collectorIsEmpty(c)``                        Return ``true`` if NULL, uninit, or empty
+``collectorLastSafe(c)``                       Return the last character, or ``0`` if empty
+``collectorDoesEndWith(c, suffix)``            Return whether the buffer ends with ``suffix``
+``collectorCanAppend(c, n)``                   Check whether ``n`` bytes fit within ``lenLimit``
+``collectorTruncate(c, len)``                  Truncate to ``len`` bytes (no-op if longer)
+``collectorChop(c)``                           Remove the last character if non-empty
+``collectorCompact(c, dropLast)``              Optionally revert to ``lastLen`` and strip
+                                               leading/trailing whitespace
+============================================== =====================================================
+
+Reference parsers
+......................................................................
+
+* ``parsers/go.c`` (``GO_COLLECTOR()``, ``goCollectorPut()``,
+  ``goCollectorAppend()``)
+* ``parsers/sql.c`` (``SQL_COLLECTOR()``, ``sqlCollectorAppend()``)
+* ``parsers/python.c`` (``collectorInit()``, ``pythonCollectorAppend()``,
+  ``collectorFiniSteal()``)
+* ``parsers/gdscript.c`` (``collectorInit()``,
+  ``gdscriptCollectorAppend()``, ``collectorFiniSteal()``)
+* ``parsers/odin.c`` (``odinCollectorPut()``, ``odinCollectorAppend()``,
+  ``collectorCatWrapped()``)
+
 Multiple parsers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -568,7 +684,7 @@ Registering a ``subparser var`` to a base parser is enough for the
 bottom up choice. For handling the top down choice (e.g. specifying
 ``--language-force=<subparser>`` in a command line), more code is needed.
 
-In the top down choice, the subparser must call ``scheduleRunningBasepaser``,
+In the top down choice, the subparser must call ``scheduleRunningBaseparser``,
 declared in ``main/subparser.h``, in its ``parser`` method.
 Here, ``parser`` method means a function assigned to the ``parser`` member of
 the ``parserDefinition`` of the subparser.
@@ -768,7 +884,7 @@ Via calling callback functions defined in subparsers, their base parser
 gives chance to them making tag entries.
 
 The m4 parser calls ``newMacroNotify`` method when it finds an m4 macro is used.
-The Autoconf parser connects ``newMacroCallback`` function defined in ``parser/autoconf.c``.
+The Autoconf parser connects ``newMacroCallback`` function defined in ``parsers/autoconf.c``.
 
 
 ``parsers/autoconf.c``:
@@ -972,7 +1088,7 @@ Universal Ctags supports null tags cautiously.
 See the description for ``nulltag``/``z`` extra in :ref:`ctags(1) <ctags(1)>`.
 
 If you want to make a null tag, set 1 to ``allowNullTag`` of
-``tagEtnryInfo`` before calling ``makeTagEntry``.  ``makeTagEntry``
+``tagEntryInfo`` before calling ``makeTagEntry``.  ``makeTagEntry``
 evaluates the member. The following pseudo code doesn't work:
 
 .. code-block:: C
@@ -1006,3 +1122,94 @@ Ghost kind in regex parser (TBW)
 	automatically assigned to an empty name pattern.
 
 	Normally you don't need to know this.
+
+Limiting stack usage in recursive parsers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Parsers that use recursion to process nested structures can use the stack
+guard declared in ``main/parse.h``. The guard estimates stack usage from
+the start of the outermost guarded parser invocation. It checks that
+estimate against the current ``--stack-limit=<bytes>`` value.
+
+Call ``stackGuardCheck()`` before descending into recursive parsing
+paths that can handle nested input. If the check returns ``false``, stop
+that parsing path and let the caller unwind with its normal cleanup.
+Review how EOF propagates through the callers so that they stop parsing
+cleanly. The guard covers the paths where a parser checks it, and other
+recursive paths still need review.
+
+The parser must provide a ``discardInput`` callback. When the limit is
+exceeded, ``stackGuardCheck()`` calls that callback with the argument it
+received, then returns ``false``. The callback should consume the
+remainder of the input and leave the parser's input state at EOF.
+
+Keep stack usage bounded in the callback and in any helpers it calls.
+The callback runs after the guard limit has been exceeded, before the
+parser has unwound. Unbounded recursion there can exhaust the remaining
+stack before the callback returns. Prefer an iterative loop to discard
+the remaining input.
+
+For example, a parser that reads through a ``tokenInfo`` can pass its
+current token to the guard. An EOF-aware callback can discard the
+remaining tokens.
+
+.. code-block:: c
+
+   static void discardInput (void *data)
+   {
+       tokenInfo *token = data;
+
+       while (!isToken (token, TOKEN_EOF))
+           readToken (token);
+   }
+
+In a recursive function returning ``void``, check the guard before
+doing more parsing work.
+
+.. code-block:: c
+
+   if (!stackGuardCheck (token))
+       return;
+
+When the parser uses the guard, register the callback and set its status
+to ``STACK_GUARD_IN_USE`` in its parser definition.
+
+.. code-block:: c
+
+   def->discardInput = discardInput;
+   def->stackGuard = STACK_GUARD_IN_USE;
+
+The parser definition's ``stackGuard`` field takes one of these values.
+If the parser leaves the field unset, it is initialized to zero
+(``STACK_GUARD_UNKNOWN``).
+
+* ``STACK_GUARD_UNKNOWN`` means the parser's status has not been classified.
+* ``STACK_GUARD_IN_USE`` means the parser uses the guard. It may still
+  have recursive paths that do not use it.
+* ``STACK_GUARD_RECURSIVE_UNGUARDED`` means the parser is known to use
+  recursion and has no stack guard.
+* ``STACK_GUARD_NO_RECURSION`` means the parser is known to use no recursion.
+
+``--describe-language=<language>`` reports this status in its ``stack guard:`` line.
+Use ``--totals`` to see the highest stack usage observed by the guard.
+
+Reviewing a parser change
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+* Trace the parser's entry points and the calls that consume nested input
+  before changing its status. Consider recursion through helpers, including
+  functions that call each other. Keep ``STACK_GUARD_UNKNOWN`` if the review
+  is inconclusive.
+* Call ``stackGuardCheck()`` only during a parser invocation that has
+  registered a ``discardInput`` callback. Check before more input
+  processing or stack growth. If the check follows work that requires
+  cleanup, preserve that cleanup when returning early.
+* Use an ordinary parser test case to check that its tags are unchanged at
+  the default limit. To exercise the guard, lower ``--stack-limit`` with
+  a small, valid input. Check that ctags reports the limit and exits
+  cleanly. Use an explicit limit in the test instead of assuming that a
+  shell's stack limit applies to every child process. Exact measurements
+  can vary with the platform, compiler, and build.
+* In the pull request, name the recursive paths reviewed, show where the
+  checks are placed, and list the tests run. Mention any paths left for
+  future review, even if the parser now reports ``in-use``.

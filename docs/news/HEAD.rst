@@ -11,6 +11,9 @@ Critical bug fixes
 
 * fixes a bug where a guest parser with a regex rule using postrun flag
   could enter an infinite loop.
+* fixes bugs where a regex rule using the ``postrun`` flag did not match,
+  used a wrong line number or pattern, saw a trailing newline, or hung in
+  a guest parser.
 * fixes a bug where ``--_interactive`` mode did not exit on fatal errors
   occurring before entering the interactive main loop (such as option
   parsing errors).
@@ -22,21 +25,47 @@ Critical bug fixes
   always fills the vacated bits with zero, so a right shift of a
   negative integer no longer keeps the sign: ``-8 -1 bitshift`` gives
   2147483644 instead of -4.
+* fixes multiple guest-area bugs in ``main/read.c`` and ``main/lregex.c``:
+  wrong line numbers and patterns in multiline/multitable/PEG guest parsers,
+  broken guest offsets on CR-LF files (fixing PHP ``wp-guest-crlf``) and
+  non-zero start columns, duplicated ``File.lineFposMap`` entries in thin
+  areas, and a heap-use-after-free when ``#line`` directives appear in a
+  guest area.
 
 Common enhancement
 ---------------------------------------------------------------------
+* In debugging builds, core input and tag traces from ``-d`` go to
+  standard error instead of being mixed into tags written to standard output.
 * Makes ``--_interactive=sandbox`` option work with musl libc.
 * Removes the temporary file used for writing tags to stdout (``-o -``
   and ``--_interactive``) right after creating it, so the file no
   longer stays behind when ctags is killed. This doesn't apply to
   Windows.
+* Parsers that use ``--_mtable-regex-<LANG>`` option, for example
+  Terraform, SCSS and PuppetManifest, are much faster for large input
+  files.
 
 New and extended options and their flags
 ---------------------------------------------------------------------
 
+New option: ``--stack-limit=<bytes>``
+
+    Limits stack usage in parsers that support the stack guard.
+    The following parsers use it:
+
+    * V
+    * Go
+    * PHP
+    * Zephir
+    * Java
+    * C#
+    * D
+
 New option: ``--describe-language=<language>``
 
     Prints the various aspects of the parser implementing the language.
+    The stack guard status is reported as ``unknown``, ``in-use``,
+    ``recursive-unguarded``, or ``no-recursion``.
 
 New column, VER in the output of ``--list-{kinds-full,roles,fields,extras,params,pseudo-tags}`` options
 
@@ -52,14 +81,35 @@ Extend ``--map-<LANG>=`` and ``--langmap=`` options to choose a parser using reg
 
 	``--list-maps`` has also been extended to include regular-expression-based mappings.
 
+Readtags expression help
+
+    ``readtags -H`` now describes the ``roles`` and ``inherits`` fields as
+    strings (or ``#f`` when absent), rather than lists. The field values
+    themselves have not changed.
+
 Incompatible changes
 ---------------------------------------------------------------------
 Messages for broken symlinks are now emitted at NOTICE level instead of
 WARNING.  They are shown by default, but can be suppressed with the
 ``--quiet`` option.
 
+Building with pegof now requires an explicit ``--with-pegof=PATH`` option.
+
 Parser related changes
 ---------------------------------------------------------------------
+TOML and Cargo:
+
+    * Enable both parsers by default again. The TOML parser now stops on
+      malformed UTF-8 and handles multiline strings, non-decimal integers,
+      and keys containing supplementary Unicode characters.
+    * Support TOML 1.1 escapes, times with optional seconds, and multiline
+      inline tables with optional trailing commas.
+
+GDScript:
+
+    * Record a quoted script path and an optional inner class in inheritance
+      tags, as in ``extends "base.gd".Nested``.
+
 JavaScript:
 
     * A new field "properties" was added to indicate that a field or
@@ -79,15 +129,40 @@ JavaScript:
       ``if (i-- < n)`` or ``half = n++ / 2``, started a JSX element or a
       regular expression.  Definitions after it could be missing from the
       tags file.
+    * Skip default values in destructuring patterns, as in
+      ``var {c = {a: 1}} = o;`` or ``var [x = [a, 2], y] = o;``.  An object
+      or array literal used as a default value was parsed as a part of the
+      pattern, which made bogus variable tags such as ``1`` and ``a``.
+      Definitions after such a pattern could also be missing from the tags
+      file.
     * Parse a class expression passed as a call argument or placed in an
       array, as in ``customElements.define("x-a", class extends HTMLElement
       {})``, as a class.  It used to be read as an object literal, so its
       methods were missing from the tags file.
+    * Accept reserved words such as ``default``, ``catch``, ``for`` or ``new``
+      as property and method names.  The object or class used to be cut off at
+      the first one, so it and everything after it went missing from the tags
+      file.
 
 TypeScript:
 
     * Tag consecutive class fields that have no type annotations,
       initializers, or trailing semicolons.
+
+PHP:
+
+    * Fix a bug where an attribute, as in ``#[Route('/x')]`` or
+      ``function f(#[Target('x')] ?Foo $f = null)``, was read as a
+      comment.  The rest of the line was dropped, so definitions after an
+      attribute that is followed by code, or that spans several lines,
+      could be missing from the tags file.  A new parser-specific parameter
+      ``--param-PHP.parseAttributes=true|false`` (default: ``true``) is
+      also added to allow treating ``#[...]`` as a ``#`` line comment for
+      older PHP code.
+    * Tag every name in a constant list, as in ``const A = 1, B = 2;``, and
+      typed class constants of PHP 8.3, as in ``const string NAME = 'x';``.
+      Only the first name of a list used to be tagged, and a typed constant
+      was not tagged at all.
 
 C#:
 
@@ -101,12 +176,18 @@ Meson:
 Python:
 
     * Support type statements.
+    * Support type parameters in class and function definitions
+      (``class C[T](Base)`` and ``def f[T](x: T) -> T``).  The
+      ``inherits``, ``signature``, and ``typeref`` fields, and the tags
+      for the parameters were missing.
     * Treat Cython-specific keywords (``cdef``, ``cimport``, ``cpdef``,
       ``extern``, and ``inline``) as soft keywords so that ordinary Python
       symbols with those names are extracted as tags.
     * Read f-strings and t-strings whose replacement fields span lines,
       hold comments, or reuse the outer quotes.  Definitions after such a
       string could be missing from the tags file.
+    * Attach ``end`` fields to the classes and functions left open at the end
+      of an input file whose last line has no newline.
 
 Clojure:
 
@@ -140,6 +221,25 @@ QemuHX:
 Go:
 
     * Add ``receiver`` field to ``func`` kind tags.
+    * Fix a bug in ``type ( ... )`` declarations: the types after an alias were
+      tagged as aliases, without their members and methods.
+    * Fix a bug where the parser lost track of the end of a value in a
+      parenthesized ``var`` or ``const`` declaration when one bracketed part
+      directly followed another, as in ``f(x)(y)``, ``m["k"](x)``,
+      ``f[T]()``, or ``func() { ... }``.  Names after it could be missing from
+      the tags file, and names in the function body could be tagged.
+    * Fix a bug where methods after a struct type term in an interface, as in
+      ``~struct { Code string }``, were missing from the tags file.
+    * Fix a bug where names on the line after a trailing ``|`` in a
+      parenthesized ``var`` or ``const`` declaration were tagged as if they
+      were declared there.
+    * Include type terms in the ``inherits`` field of ``interface`` kind tags.
+      The terms of a union are separated by ``|``: an interface with
+      ``~float32 | ~float64`` has ``inherits:~float32|~float64``.
+    * Start supporting generics:
+      + Add ``tparam`` kind to extract type parameters, and
+      + Add ``tparams`` field to ``func``, ``struct``, ``interface``, ``type``,
+        and ``talias`` kind tags.
 
 Rust:
 
@@ -188,6 +288,16 @@ Perl:
       Non-ASCII characters in subroutine names, package names, etc., are
       now preserved instead of being cut at the first non-ASCII byte.
 
+Ruby:
+
+    * Tag singleton methods defined with a literal name using
+      ``define_singleton_method`` or ``self.define_singleton_method``.
+    * Skip the bodies of here documents (#454).
+      Text like ``def`` or ``class`` in a here document was tagged, and
+      ``end`` or ``if`` in it broke the scopes of the tags after it.
+    * Add ``heredoc``/``h`` kind (disabled by default) with ``endmarker``
+      role and ``end`` field for extracting here-document markers.
+
 CPreProcessor/C/C++/CUDA:
 
     * Extract files embedded with #embed with newly introduced ``datafile``/``b``
@@ -195,6 +305,11 @@ CPreProcessor/C/C++/CUDA:
     * Handle the C23 and C++23 ``#elifdef`` and ``#elifndef`` directives as
       ``#elif``.  Definitions in such a branch after ``#if 0`` were missing
       from the tags file.
+
+Make:
+
+    * Tag variables assigned with ``::=`` and ``:::=`` as macros
+      instead of targets (#4662).
 
 New parsers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -216,6 +331,24 @@ Readtags
 ---------------------------------------------------------------------
 
 * Update the bundled libreadtags to version 0.5.0.
+
+* Update the bundled libreadtags to commit ``d99e9057`` (post-0.6.0).
+  This brings the following behavior changes to ``readtags``:
+
+  * Fix binary search failures on long tag lines (> 512 bytes), long
+    final lines, and duplicate tags at offset 0 (libreadtags#59), and
+    bound empty-line scanning to O(E).
+  * Align binary search ordering with canonical escaping and raw-byte
+    sorting specified in :ref:`tags(5) <tags(5)>` (libreadtags#30,
+    libreadtags#70).  Non-canonically escaped entries (such as lowercase
+    ``\x1b`` or ``\x09``) in sorted tags files may not match under
+    binary search; pass ``-s0`` to force linear search.
+  * Make case-insensitive matching (``-i``) use locale-independent ASCII
+    case folding so non-ASCII bytes are not folded incorrectly under
+    non-C locales (e.g., ``en_US.iso885915``).
+  * **(Incompatible change)** The ``NAME`` action (``tagsFind()``) now
+    searches only regular tags and no longer matches pseudo-tags
+    (``!_...``).  Use ``-D`` or ``-P`` to access pseudo-tags.
 
 * Add ``list`` operator to the filter and sorter engines.
   The operator was available only in the formatter expression.
