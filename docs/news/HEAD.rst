@@ -34,6 +34,8 @@ Critical bug fixes
 
 Common enhancement
 ---------------------------------------------------------------------
+* In debugging builds, core input and tag traces from ``-d`` go to
+  standard error instead of being mixed into tags written to standard output.
 * Makes ``--_interactive=sandbox`` option work with musl libc.
 * Removes the temporary file used for writing tags to stdout (``-o -``
   and ``--_interactive``) right after creating it, so the file no
@@ -288,6 +290,8 @@ Perl:
 
 Ruby:
 
+    * Tag singleton methods defined with a literal name using
+      ``define_singleton_method`` or ``self.define_singleton_method``.
     * Skip the bodies of here documents (#454).
       Text like ``def`` or ``class`` in a here document was tagged, and
       ``end`` or ``if`` in it broke the scopes of the tags after it.
