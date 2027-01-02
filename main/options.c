@@ -15,9 +15,6 @@
 #define OPTION_WRITE
 #include "options_p.h"
 
-#ifndef _GNU_SOURCE
-# define _GNU_SOURCE   /* for asprintf */
-#endif
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -40,6 +37,7 @@
 #include "writer_p.h"
 #include "trace.h"
 #include "flags_p.h"
+#include "stackguard_p.h"
 
 #ifdef HAVE_JANSSON
 #include <jansson.h>
@@ -508,6 +506,10 @@ static optionDescription LongOptionDescription [] = {
  {0,0,"       input file."},
  {1,0,"  --quiet[=(yes|no)]"},
  {1,0,"       Don't print NOTICE class messages [no]."},
+ {1,0,"  --stack-limit=<bytes>"},
+ {1,0,"       Limit the stack usage while parsing, in bytes ",
+  makeStackGuardHelpDescription },
+ {1,0,"       Use 0 to restore the default. Values above it are capped at the default."},
  {1,0,"  --totals[=(yes|no|extra)]"},
  {1,0,"       Print statistics about input and tag files [no]."},
  {1,0,"  --verbose[=(yes|no)]"},
@@ -637,6 +639,14 @@ static struct Feature {
 #ifdef HAVE_PCRE2
 	{"pcre2", "has pcre2 regex engine"},
 #endif
+#if HAVE_SYS_RESOURCE_H
+	{"rlimit-based-stack-guard", "uses getrlimit to determine the default stack limit" },
+#elif (HAVE_GETCURRENTTHREADSTACKLIMITS \
+	   && !NEED_PROTO_GETCURRENTTHREADSTACKLIMITS)
+	{"thread-stack-limit-based-stack-guard", "uses GetCurrentThreadStackLimits to determine the default stack limit" },
+#else
+	{"static-stack-guard", "sets the default stack limit statically" },
+#endif
 	{NULL,}
 };
 
@@ -660,58 +670,6 @@ static bool getBooleanOption (const char *const option, const char *const parame
 /*
 *   FUNCTION DEFINITIONS
 */
-
-#ifndef HAVE_ASPRINTF
-
-/* Some versions of MinGW are missing _vscprintf's declaration, although they
- * still provide the symbol in the import library.
- */
-#ifdef __MINGW32__
-_CRTIMP int _vscprintf(const char *format, va_list argptr);
-#endif
-
-#ifndef va_copy
-#define va_copy(dest, src) (dest = src)
-#endif
-
-int asprintf(char **strp, const char *fmt, ...)
-{
-	va_list args;
-	va_list args_copy;
-	int length;
-	size_t size;
-
-	va_start(args, fmt);
-
-	va_copy(args_copy, args);
-
-#ifdef _WIN32
-	/* We need to use _vscprintf to calculate the length as vsnprintf returns -1
-	 * if the number of characters to write is greater than count.
-	 */
-	length = _vscprintf(fmt, args_copy);
-#else
-	char dummy;
-	length = vsnprintf(&dummy, sizeof dummy, fmt, args_copy);
-#endif
-
-	va_end(args_copy);
-
-	Assert(length >= 0);
-	size = length + 1;
-
-	*strp = malloc(size);
-	if (!*strp) {
-		return -1;
-	}
-
-	va_start(args, fmt);
-	vsnprintf(*strp, size, fmt, args);
-	va_end(args);
-
-	return length;
-}
-#endif
 
 extern void verbose (const char *const format, ...)
 {
@@ -2408,6 +2366,7 @@ static void processDescribeLanguage(const char *const option,
 	printf("version: %u.%u\n",
 		   getLanguageVersionCurrent (language),
 		   getLanguageVersionAge (language));
+	printf("stack guard: %s\n", getLanguageStackGuardStatusName (language));
 
 	puts("");
 	puts("Mappings/rexprs");
@@ -2701,6 +2660,26 @@ static void processPseudoTags (const char *const option CTAGS_ATTR_UNUSED,
 		vStringClear (str);
 	}
 	vStringDelete (str);
+}
+
+static void processStackLimit (
+		const char *const option, const char *const parameter)
+{
+	if (parameter == NULL || parameter[0] == '\0')
+		error (FATAL, "A positive number or 0 is needed after --%s option", option);
+
+	const char *number = parameter;
+	while (isspace ((unsigned char) *number))
+		number++;
+
+	unsigned long limit = 0;
+	if (*number == '-' || !strToULong(number, 0, &limit))
+		error (FATAL, "Invalid stack limit: %s", parameter);
+	if (limit > SIZE_MAX)
+		error (FATAL, "Too large limit: %s (> " STACK_GUARD_SIZE_FORMAT ")",
+			   parameter, (size_t) SIZE_MAX);
+
+	stackGuardSetLimit ((size_t)limit);
 }
 
 static void processSortOption (
@@ -3009,9 +2988,7 @@ static void processMaxRecursionDepthOption (const char *const option, const char
 static char *makePatternLengthLimitHelpDescription (const char *template)
 {
 	char *str = NULL;
-	asprintf (&str, template, Option.patternLengthLimit);
-	if (str == NULL)
-		error (FATAL, "out of memory");
+	xAsprintf (&str, template, Option.patternLengthLimit);
 	return str;
 }
 
@@ -3112,6 +3089,7 @@ static parametricOption ParametricOptions [] = {
 	{ "output-format",          processOutputFormat,            true,   STAGE_ANY },
 	{ "pattern-length-limit",   processPatternLengthLimit,      true,   STAGE_ANY },
 	{ "pseudo-tags",            processPseudoTags,              false,  STAGE_ANY },
+	{ "stack-limit",            processStackLimit,              true,   STAGE_ANY },
 	{ "sort",                   processSortOption,              true,   STAGE_ANY },
 	{ "tag-relative",           processTagRelative,             true,   STAGE_ANY },
 	{ "totals",                 processTotals,                  true,   STAGE_ANY },
