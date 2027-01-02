@@ -403,11 +403,15 @@ AC_SUBST(RST2MAN_OPTIONS)
 AM_CONDITIONAL([HAS_GNU_SED], [sed --version 2>/dev/null | grep -q GNU])
 
 AC_ARG_WITH([pegof],
-  AS_HELP_STRING([--with-pegof=PATH], [Location of pegof (auto)]),
-  [PEGOF="$withval"],
-  [AC_PATH_PROGS(PEGOF,
-    [pegof],
-    [no])])
+  AS_HELP_STRING([--with-pegof=PATH], [Use the specified pegof executable (default: disabled)]),
+  [AS_CASE([$withval],
+    [no], [PEGOF=no],
+    [*/*], [AS_IF([test -f "$withval" && test -x "$withval"],
+      [PEGOF="$withval"],
+      [AC_MSG_ERROR([pegof is not an executable file: $withval])])],
+    [AC_MSG_ERROR([--with-pegof requires a path to the pegof executable])])],
+  [PEGOF=no])
+AC_SUBST([PEGOF])
 AM_CONDITIONAL([HAVE_PEGOF], [test "x$PEGOF" != "xno"])
 
 # Checks for operating environment
@@ -506,6 +510,7 @@ fi
 
 AC_CHECK_HEADERS([direct.h dirent.h fcntl.h io.h stat.h types.h unistd.h])
 AC_CHECK_HEADERS([sys/dir.h sys/stat.h sys/types.h sys/wait.h])
+AC_CHECK_HEADERS([sys/resource.h])
 
 # Checks for header file macros
 # -----------------------------
@@ -645,7 +650,6 @@ if test "$REPLACE_FNMATCH" != 0; then
 	AC_DEFINE([USE_GNULIB_FNMATCH])
 fi
 
-AC_CHECK_FUNCS(asprintf)
 AC_CHECK_FUNCS(strcasecmp stricmp, break)
 AC_CHECK_FUNCS(strncasecmp strnicmp, break)
 
@@ -875,6 +879,7 @@ if test "${enable_static}" = "yes"; then
 	fi
 fi
 
+AC_CHECK_FUNCS(GetCurrentThreadStackLimits)
 
 # Checks for missing prototypes
 # -----------------------------
@@ -888,6 +893,8 @@ fi
 if test "$have_ftruncate" = yes ; then
 	CHECK_PROTO(ftruncate, unistd.h)
 fi
+
+CHECK_PROTO(GetCurrentThreadStackLimits, windows.h)
 
 # Process library configuration options
 # -------------------------------------

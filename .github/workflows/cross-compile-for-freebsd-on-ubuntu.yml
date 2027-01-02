@@ -1,18 +1,22 @@
 name: cross compile for FreeBSD on Ubuntu
 
 on:
-  push:
-    branches: [ master ]
-  pull_request:
-    branches: [ master ]
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        freebsd-release-version: ['15.1', '15.0', '14.5', '14.4', '14.3', '14.2', '14.1', '14.0', '13.5', '13.4', '13.3', '13.2', '13.1', '13.0']
+        freebsd-release-version: ['15.2', '15.1', '15.0', '14.5', '14.4', '14.3', '14.2', '14.1', '14.0', '13.5', '13.4', '13.3', '13.2', '13.1', '13.0']
         # https://archive.freebsd.org/old-releases/amd64/
+        # https://ftpmirror.your.org/pub/FreeBSD-Archive/old-releases/amd64/
 
     runs-on: ubuntu-latest
 
@@ -31,7 +35,7 @@ jobs:
       - run: install -d amd64-unknown-freebsd-sysroot
       - run: install -d amd64-unknown-freebsd-3rdroot
 
-      - run: curl --fail -L -o amd64-unknown-freebsd-sysroot.txz https://archive.freebsd.org/old-releases/amd64/${{ matrix.freebsd-release-version }}-RELEASE/base.txz
+      - run: curl --fail -L -o amd64-unknown-freebsd-sysroot.txz https://ftpmirror.your.org/pub/FreeBSD-Archive/old-releases/amd64/${{ matrix.freebsd-release-version }}-RELEASE/base.txz
       - run: tar vxf    amd64-unknown-freebsd-sysroot.txz -C amd64-unknown-freebsd-sysroot
 
       - name: build zlib

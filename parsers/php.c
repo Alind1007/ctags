@@ -25,6 +25,7 @@
 #include "routines.h"
 #include "debug.h"
 #include "objpool.h"
+#include "param.h"
 #include "promise.h"
 #include "trace.h"
 
@@ -282,6 +283,24 @@ typedef struct {
 
 static langType Lang_php;
 static langType Lang_zephir;
+
+static bool ParseAttributes = true;
+
+static bool phpParseAttributesHandler (const langType language CTAGS_ATTR_UNUSED,
+									   const char *name, const char *arg)
+{
+	ParseAttributes = paramParserBool (arg, ParseAttributes, name, "parameter");
+	return true;
+}
+
+static paramDefinition PhpParams [] = {
+	{
+		.name = "parseAttributes",
+		.desc = "parse '#[...]' as PHP 8+ attributes instead of comments ([true] or false)",
+		.handleParam = phpParseAttributesHandler,
+		.version = 1,
+	},
+};
 
 static bool InPhp = false; /* whether we are between <? ?> */
 /* whether the next token may be a keyword, e.g. not after "::" or "->" */
@@ -921,6 +940,42 @@ static int skipSingleComment (void)
 	return c;
 }
 
+static void readToken (tokenInfo *const token);
+
+/* "#[" starts an attribute since PHP 8 and is a comment before that.
+ * Zephir has no attributes. */
+static bool hasAttributes (void)
+{
+	return (getInputLanguage () == Lang_php && ParseAttributes);
+}
+
+/* skips an attribute, "#[" is already read.  Reading tokens takes care of the
+ * strings, heredocs and comments inside it, which can contain brackets */
+static void skipAttribute (void)
+{
+	tokenInfo *const token = newToken ();
+	int depth = 1;
+
+	if (!stackGuardCheck (token))
+	{
+		deleteToken (token);
+		return;
+	}
+
+	while (depth > 0)
+	{
+		readToken (token);
+		if (token->type == TOKEN_OPEN_SQUARE)
+			depth++;
+		else if (token->type == TOKEN_CLOSE_SQUARE)
+			depth--;
+		else if (token->type == TOKEN_EOF)
+			break;
+	}
+
+	deleteToken (token);
+}
+
 static void readToken (tokenInfo *const token)
 {
 	int c;
@@ -1047,10 +1102,19 @@ getNextChar:
 			break;
 		}
 
-		case '#': /* comment */
-			skipSingleComment ();
+		case '#': /* comment, or the start of an attribute */
+		{
+			int d = getcFromInputFile ();
+
+			if (d == '[' && hasAttributes ())
+				skipAttribute ();
+			else
+			{
+				ungetcToInputFile (d);
+				skipSingleComment ();
+			}
 			goto getNextChar;
-			break;
+		}
 
 		case '+':
 		case '-':
@@ -1492,25 +1556,73 @@ static bool parseFunction (tokenInfo *const token, const tokenInfo *name)
 }
 
 /* parses declarations of the form
- * 	const NAME = VALUE */
+ * 	const NAME = VALUE
+ * 	const NAME = VALUE, OTHER = VALUE
+ * 	const TYPE NAME = VALUE */
 static bool parseConstant (tokenInfo *const token)
 {
-	tokenInfo *name;
+	tokenInfo *name = newToken ();
+	bool readNext = false;
 
 	readToken (token); /* skip const keyword */
-	if (token->type != TOKEN_IDENTIFIER && token->type != TOKEN_KEYWORD)
-		return false;
+	while (true)
+	{
+		bool hasName = false;
 
-	name = newToken ();
-	copyToken (name, token, true);
+		/* NAME is the last word before the equal sign, there may be a type
+		 * in front of it */
+		while (token->type != TOKEN_EQUAL_SIGN &&
+			   token->type != TOKEN_SEMICOLON &&
+			   token->type != TOKEN_COMMA &&
+			   token->type != TOKEN_OPEN_CURLY &&
+			   token->type != TOKEN_CLOSE_CURLY &&
+			   token->type != TOKEN_EOF)
+		{
+			if (token->type == TOKEN_IDENTIFIER || token->type == TOKEN_KEYWORD)
+			{
+				copyToken (name, token, true);
+				hasName = true;
+			}
+			readToken (token);
+		}
+		if (! hasName || token->type != TOKEN_EQUAL_SIGN)
+			break;
 
-	readToken (token);
-	if (token->type == TOKEN_EQUAL_SIGN)
 		makeSimplePhpTag (name, K_DEFINE, ACCESS_UNDEFINED);
+
+		/* skip the value */
+		int depth = 0;
+		readToken (token);
+		while (token->type != TOKEN_EOF &&
+			   (depth > 0 ||
+				(token->type != TOKEN_COMMA &&
+				 token->type != TOKEN_SEMICOLON)))
+		{
+			if (token->type == TOKEN_OPEN_PAREN ||
+				token->type == TOKEN_OPEN_SQUARE ||
+				token->type == TOKEN_OPEN_CURLY)
+				depth++;
+			else if (token->type == TOKEN_CLOSE_PAREN ||
+					 token->type == TOKEN_CLOSE_SQUARE ||
+					 token->type == TOKEN_CLOSE_CURLY)
+			{
+				if (depth == 0)
+					break;
+				depth--;
+			}
+			readToken (token);
+		}
+		if (token->type == TOKEN_SEMICOLON)
+			readNext = true;
+		if (token->type != TOKEN_COMMA)
+			break;
+
+		readToken (token); /* skip the comma */
+	}
 
 	deleteToken (name);
 
-	return token->type == TOKEN_EQUAL_SIGN;
+	return readNext;
 }
 
 /* parses declarations of the form
@@ -1779,6 +1891,12 @@ static void enterScope (tokenInfo *const parentToken,
 {
 	TRACE_ENTER();
 
+	if (!stackGuardCheck (parentToken))
+	{
+		TRACE_LEAVE();
+		return;
+	}
+
 	tokenInfo *token = newToken ();
 	vString *typeName = vStringNew ();
 	int origParentKind = parentToken->parentKind;
@@ -1884,6 +2002,17 @@ static void enterScope (tokenInfo *const parentToken,
 	TRACE_LEAVE();
 }
 
+static void discardInput (void *data)
+{
+	tokenInfo *token = data;
+
+	/* Skip lexing while the stack usage is already over the limit. */
+	InPhp = true;
+	while (getcFromInputFile () != EOF)
+		;
+	token->type = TOKEN_EOF;
+}
+
 static void findTags (bool startsInPhpMode)
 {
 	TRACE_ENTER();
@@ -1963,10 +2092,16 @@ extern parserDefinition* PhpParser (void)
 	def->kindCount  = ARRAY_SIZE (PhpKinds);
 	def->extensions = extensions;
 	def->parser     = findPhpTags;
+	def->stackGuard = STACK_GUARD_IN_USE;
+	def->discardInput = discardInput;
 	def->initialize = initializePhpParser;
 	def->finalize   = finalize;
 	def->keywordTable = PhpKeywordTable;
 	def->keywordCount = ARRAY_SIZE (PhpKeywordTable);
+	def->paramTable = PhpParams;
+	def->paramCount = ARRAY_SIZE (PhpParams);
+	def->versionCurrent = 1;
+	def->versionAge = 1;
 	return def;
 }
 
@@ -1978,6 +2113,8 @@ extern parserDefinition* ZephirParser (void)
 	def->kindCount  = ARRAY_SIZE (PhpKinds);
 	def->extensions = extensions;
 	def->parser     = findZephirTags;
+	def->stackGuard = STACK_GUARD_IN_USE;
+	def->discardInput = discardInput;
 	def->initialize = initializeZephirParser;
 	def->finalize   = finalize;
 	def->keywordTable = PhpKeywordTable;

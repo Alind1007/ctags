@@ -1377,7 +1377,6 @@ static void globalScope (vString * const ident, objcToken what,
 
 static void findObjcTags (void)
 {
-	vString *name = vStringNew ();
 	lexingState st;
 	objcToken tok;
 
@@ -1409,7 +1408,6 @@ static void findObjcTags (void)
 	}
 	vStringDelete(st.name);
 
-	vStringDelete (name);
 	vStringDelete (parentName);
 	vStringDelete (tempName);
 	objcStringDelete (fullMethodName);

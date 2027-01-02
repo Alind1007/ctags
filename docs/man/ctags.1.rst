@@ -1329,6 +1329,20 @@ Listing Options
 	languages, and then exits.
 	``all`` is used as default value if the option argument is omitted.
 
+	The meaning of columns are as follows:
+
+	LANGUAGE
+		The name of language having the parameter.
+
+	NAME
+		The name of the parameter.
+
+	VER
+		The parser version introducing the parameter.
+
+	DESCRIPTION
+		Human readable description for the parameter.
+
 ``--list-pseudo-tags``
 	Output list of pseudo-tags.
 
@@ -1389,6 +1403,15 @@ Miscellaneous Options
 ``--describe-language=<language>``
 	Prints the various aspects of the parser implementing the language.
 
+	The ``stack guard:`` line reports one of the following values.
+
+	* ``unknown`` means the parser's status has not been classified.
+	* ``in-use`` means the parser uses the stack guard. It may still
+	  have recursive paths that do not use it.
+	* ``recursive-unguarded`` means the parser uses recursion and has
+	  no stack guard.
+	* ``no-recursion`` means the parser does not use recursion.
+
 	(since version 6.3.0)
 
 ``--help``
@@ -1411,10 +1434,30 @@ Miscellaneous Options
 ``--quiet[=(yes|no)]``
 	Write fewer messages (default is ``no``).
 
+``--stack-limit=<bytes>``
+	Limit stack usage while parsing, in bytes.
+	Run ``--help`` without a stack limit override to see the default.
+	Use ``0`` to restore the default. A value above the default
+	produces a warning and is capped at the default.
+
+	ctags derives the default from the system's stack
+	limit when it can obtain a finite bound, leaving room for stack
+	usage outside the guarded parser. It uses a fixed, finite fallback
+	otherwise. Run ``--list-features`` to see which method the build can use.
+
+	This option applies to parsers that use the stack guard. Run
+	``--describe-language=<language>`` to see a parser's stack guard status.
+	Use ``--totals`` to report the highest stack usage observed by the guard.
+
 ``--totals[=(yes|no|extra)]``
 	Prints statistics about the source files read and the tag file written
 	during the current invocation of ctags. This option
 	is ``no`` by default.
+
+	When the stack guard takes a measurement, the statistics include the
+	highest observed stack usage and the input file where it occurred.
+	If no stack usage was sampled, the line reads
+	``Observed peak stack usage: not measured``.
 
 	The ``extra`` value prints parser specific statistics for parsers
 	gathering such information.
